@@ -1,0 +1,3 @@
+/* esm.sh - @radix-ui/react-direction@1.1.0 */
+import*as r from"../../../react@18.3.1/es2022/react.mjs";import{jsx as n}from"../../../react@18.3.1/es2022/jsx-runtime.mjs";var o=r.createContext(void 0),c=t=>{let{dir:e,children:i}=t;return n(o.Provider,{value:e,children:i})};function v(t){let e=r.useContext(o);return t||e||"ltr"}var d=c;export{c as DirectionProvider,d as Provider,v as useDirection};
+//# sourceMappingURL=react-direction.mjs.map
