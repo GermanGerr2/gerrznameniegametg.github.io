@@ -1,4 +1,4 @@
-<!DOCTYPE html><html lang="ru" dir="ltr"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"><link href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;700&amp;display=swap" rel="stylesheet"><link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet"><title>Гримуар Бездны: Пошаговая Арена</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 100 100%27%3E%3Ctext y=%27.9em%27 font-size=%2790%27%3E%F0%9F%94%AE%3C/text%3E%3C/svg%3E"><script type="importmap">
+<!DOCTYPE html><html lang="ru" dir="ltr"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"><link href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;700&amp;display=swap" rel="stylesheet"><link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet"><title>Знамение</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 100 100%27%3E%3Ctext y=%27.9em%27 font-size=%2790%27%3E%F0%9F%94%AE%3C/text%3E%3C/svg%3E"><script type="importmap">
 {
   "imports": {
     "https://widgetlibs.static.usercontent.goog/react/jsx-runtime-Dc9ViRTo.js": "./wlibs/jsx-runtime.js",
@@ -20,28 +20,6 @@
 <script>
 (function () {
   // --- Telegram Mini App bootstrap ---
-    // --- Telegram CloudStorage helper (with localStorage fallback) ---
-  window.__tgStorage = {
-    get: function (key, cb) {
-      if (tg && tg.CloudStorage) {
-        try {
-          tg.CloudStorage.getItem(key, function (err, val) {
-            if (!err && val) return cb(val);
-            try { cb(localStorage.getItem(key)); } catch (e) { cb(null); }
-          });
-          return;
-        } catch (e) {}
-      }
-      try { cb(localStorage.getItem(key)); } catch (e) { cb(null); }
-    },
-    set: function (key, value) {
-      var str = typeof value === 'string' ? value : JSON.stringify(value);
-      try { localStorage.setItem(key, str); } catch (e) {}
-      if (tg && tg.CloudStorage) {
-        try { tg.CloudStorage.setItem(key, str); } catch (e) {}
-      }
-    }
-  };
   var tg = window.Telegram && window.Telegram.WebApp;
   if (tg) {
     try { tg.ready(); } catch (e) {}
@@ -2659,6 +2637,69 @@ function ArenaWidget() {
     wave_slayer: false
   });
   const [bossChest, setBossChest] = useState(null);
+  const storageLoadedRef = useRef(false);
+
+  // Загрузка сохранения из Telegram CloudStorage при запуске
+  useEffect(() => {
+    const store = window.__tgStorage;
+    if (!store) {
+      storageLoadedRef.current = true;
+      return;
+    }
+    store.get("grimoire_abyss_save_v1", (raw) => {
+      if (raw) {
+        try {
+          const data = JSON.parse(raw);
+          if (typeof data.dummyGold === "number") setDummyGold(data.dummyGold);
+          if (typeof data.xp === "number") setXp(data.xp);
+          if (typeof data.level === "number") setLevel(data.level);
+          if (typeof data.prestige === "number") setPrestige(data.prestige);
+          if (typeof data.playerName === "string") setPlayerName(data.playerName);
+          if (data.profileStats) setProfileStats((prev) => ({ ...prev, ...data.profileStats }));
+          if (Array.isArray(data.unlockedMageSkins)) setUnlockedMageSkins(data.unlockedMageSkins);
+          if (Array.isArray(data.unlockedStaffSkins)) setUnlockedStaffSkins(data.unlockedStaffSkins);
+          if (typeof data.selectedMageSkin === "string") setSelectedMageSkin(data.selectedMageSkin);
+          if (typeof data.selectedStaffSkin === "string") setSelectedStaffSkin(data.selectedStaffSkin);
+          if (data.dailyProgress) setDailyProgress((prev) => ({ ...prev, ...data.dailyProgress }));
+          if (data.dailyClaimed) setDailyClaimed((prev) => ({ ...prev, ...data.dailyClaimed }));
+        } catch (e) {}
+      }
+      storageLoadedRef.current = true;
+    });
+  }, []);
+
+  // Автосохранение при изменении прогресса
+  useEffect(() => {
+    if (!storageLoadedRef.current || !window.__tgStorage) return;
+    const payload = {
+      dummyGold,
+      xp,
+      level,
+      prestige,
+      playerName,
+      profileStats,
+      unlockedMageSkins,
+      unlockedStaffSkins,
+      selectedMageSkin,
+      selectedStaffSkin,
+      dailyProgress,
+      dailyClaimed
+    };
+    window.__tgStorage.set("grimoire_abyss_save_v1", payload);
+  }, [
+    dummyGold,
+    xp,
+    level,
+    prestige,
+    playerName,
+    profileStats,
+    unlockedMageSkins,
+    unlockedStaffSkins,
+    selectedMageSkin,
+    selectedStaffSkin,
+    dailyProgress,
+    dailyClaimed
+  ]);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const audioRef = useRef(null);
   if (!audioRef.current) {
@@ -5038,44 +5079,6 @@ function ArenaWidget() {
             style: { backgroundColor: "#070b14" },
             children: [
               /* @__PURE__ */ jsxs("div", { className: "absolute top-0 end-0 p-1.5 sm:p-3 z-10 flex items-center justify-end gap-1 pointer-events-none", children: [
-                /* @__PURE__ */ jsx(
-                  Button,
-                  {
-                    variant: "secondary",
-                    size: "icon",
-                    "aria-label": isFullscreen ? "Выйти из полноэкранного режима" : "На весь экран",
-                    onClick: toggleFullscreen,
-                    className: "h-7 w-7 sm:h-8 sm:w-8 shadow-none bg-slate-900/90 hover:bg-indigo-950/90 text-sky-200 border border-indigo-500/40 pointer-events-auto",
-                    children: /* @__PURE__ */ jsx("span", { className: "material-icons !text-sm sm:!text-base", children: isFullscreen ? "fullscreen_exit" : "fullscreen" })
-                  }
-                ),
-                /* @__PURE__ */ jsx(
-                  Button,
-                  {
-                    variant: "secondary",
-                    size: "icon",
-                    "aria-label": soundEnabled ? "Выключить звук" : "Включить звук",
-                    onClick: () => {
-                      const next = !soundEnabled;
-                      setSoundEnabled(next);
-                      if (next) audioRef.current?.startMusic();
-                    },
-                    className: "h-7 w-7 sm:h-8 sm:w-8 shadow-none bg-slate-900/90 hover:bg-indigo-950/90 text-sky-200 border border-indigo-500/40 pointer-events-auto",
-                    children: /* @__PURE__ */ jsx("span", { className: "material-icons !text-sm sm:!text-base", children: soundEnabled ? "volume_up" : "volume_off" })
-                  }
-                ),
-                /* @__PURE__ */ jsx(
-                  Button,
-                  {
-                    variant: "secondary",
-                    size: "icon",
-                    "aria-label": isPlaying ? "Пауза анимации" : "Запустить анимацию",
-                    onClick: () => setIsPlaying(!isPlaying),
-                    className: "h-7 w-7 sm:h-8 sm:w-8 shadow-none bg-slate-900/90 hover:bg-indigo-950/90 text-sky-200 border border-indigo-500/40 pointer-events-auto",
-                    children: /* @__PURE__ */ jsx("span", { className: "material-icons !text-sm sm:!text-base", children: isPlaying ? "pause" : "play_arrow" })
-                  }
-                )
-              ] }),
               /* @__PURE__ */ jsxs(
                 "svg",
                 {
@@ -6260,7 +6263,7 @@ function ArenaWidget() {
                         {
                           transform: `translate(${Math.max(
                             isCompactPhone ? 122 : 180,
-                            width - barWidth - (isCompactPhone ? 92 : 124)
+                            width - barWidth - (isCompactPhone ? 10 : 18)
                           )}, ${isCompactPhone ? 10 : 16})`,
                           children: [
                             /* @__PURE__ */ jsx(
