@@ -42,26 +42,6 @@
     try { tg.HapticFeedback.impactOccurred('light'); } catch (err) {}
   }, { passive: true });
 
-  // --- Audio: resume suspended AudioContexts on first user gesture (Telegram WebView policy) ---
-  try {
-    var AC = window.AudioContext || window.webkitAudioContext;
-    if (AC) {
-      var instances = [];
-      var origResume = AC.prototype.resume;
-      AC.prototype.resume = function () {
-        if (instances.indexOf(this) === -1) instances.push(this);
-        return origResume.apply(this, arguments);
-      };
-      window.__tgResumeAudio = function () {
-        for (var i = 0; i < instances.length; i++) {
-          try { if (instances[i].state === 'suspended') instances[i].resume(); } catch (e) {}
-        }
-      };
-      document.addEventListener('pointerdown', function () {
-        if (window.__tgResumeAudio) window.__tgResumeAudio();
-      }, { passive: true });
-    }
-  } catch (e) {}
 })();
 </script><script type="module">
 import { jsx, jsxs, Fragment } from 'https://widgetlibs.static.usercontent.goog/react/jsx-runtime-Dc9ViRTo.js';
@@ -2089,9 +2069,10 @@ class ArcaneAudioEngine {
   musicTimer = null;
   step = 0;
   enabled = true;
+  unlocked = false;
   inShop = false;
   ensureContext() {
-    if (!this.enabled || typeof window === "undefined") return null;
+    if (!this.enabled || !this.unlocked) return null;
     if (!this.ctx) {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) return null;
@@ -2128,12 +2109,12 @@ class ArcaneAudioEngine {
     this.inShop = inShop;
   }
   startMusic() {
-    if (!this.enabled || this.musicTimer !== null || typeof window === "undefined")
+    if (!this.enabled || !this.unlocked || this.musicTimer !== null)
       return;
     const playStep = () => {
       if (!this.enabled) return;
       const ctx = this.ensureContext();
-      if (!ctx || !this.musicGain) return;
+      if (!ctx || ctx.state !== "running" || !this.musicGain) return;
       const now = ctx.currentTime;
       const combatNotes = [146.83, 174.61, 220, 233.08, 220, 174.61, 164.81, 130.81];
       const shopNotes = [146.83, 220, 261.63, 293.66, 329.63, 293.66, 261.63, 220];
@@ -2542,18 +2523,145 @@ function classifyGesture(rawPoints, unlockedSpells, strokeBreaks = []) {
 function FallbackComponent() {
   return /* @__PURE__ */ jsx("div", { dir: DIR, lang: LANG, className: "p-5 text-error text-sm font-medium", children: "Произошла ошибка при загрузке арены." });
 }
-function App() {
-  return /* @__PURE__ */ jsx(ErrorBoundary, { FallbackComponent, children: /* @__PURE__ */ jsx(ArenaWidget, {}) });
+// Only long-term profile progress is saved; each battle starts fresh.
+const SAVE_KEY = "grimoire_abyss_save_v1";
+const TG_APP = window.Telegram?.WebApp;
+const LOCAL_SAVE_KEY = TG_APP?.initData && TG_APP.initDataUnsafe?.user?.id
+  ? `${SAVE_KEY}:${TG_APP.initDataUnsafe.user.id}` : SAVE_KEY;
+const DEFAULT_PROFILE_STATS = {
+  runsCompleted: 0, totalKills: 0, bestWave: 1, bestTowerFloor: 0,
+  bossesDefeated: 0, totalDamageDealt: 0, successfulParries: 0,
+  spellCastCounts: {}, totalGoldEarned: 0, totalXpEarned: 0
+};
+function localDay() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 }
-function ArenaWidget() {
+function freshDaily(date) {
+  return {
+    date,
+    progress: Object.fromEntries(DAILY_CHALLENGES.map(({ id }) => [id, 0])),
+    claimed: Object.fromEntries(DAILY_CHALLENGES.map(({ id }) => [id, false]))
+  };
+}
+function readSave(raw) {
+  try {
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+    const count = (value, fallback = 0) => Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+    const stats = data.profileStats;
+    const profileStats = Object.fromEntries(Object.entries(DEFAULT_PROFILE_STATS)
+      .filter(([key]) => key !== "spellCastCounts")
+      .map(([key, fallback]) => [key, count(stats?.[key], fallback)]));
+    profileStats.spellCastCounts = Object.fromEntries(SPELLS
+      .filter(({ id }) => count(stats?.spellCastCounts?.[id]) > 0)
+      .map(({ id }) => [id, stats.spellCastCounts[id]]));
+    const unlocked = (ids, skins) => skins.filter(({ id }, index) => index === 0 || (Array.isArray(ids) && ids.includes(id))).map(({ id }) => id);
+    const unlockedMageSkins = unlocked(data.unlockedMageSkins, MAGE_SKINS);
+    const unlockedStaffSkins = unlocked(data.unlockedStaffSkins, STAFF_SKINS);
+    const day = localDay();
+    const daily = freshDaily(day);
+    if (data.dailyDate === day || data.dailyDate == null) {
+      for (const { id, target } of DAILY_CHALLENGES) {
+        daily.progress[id] = Math.min(target, count(data.dailyProgress?.[id]));
+        daily.claimed[id] = data.dailyClaimed?.[id] === true;
+      }
+    }
+    const level = Math.min(50, Math.max(1, count(data.level, 1)));
+    return {
+      savedAt: count(data.savedAt), dummyGold: count(data.dummyGold),
+      xp: Math.min(count(data.xp), getXpThresholdForLevel(level) - 1), level,
+      prestige: count(data.prestige), playerName: typeof data.playerName === "string" ? data.playerName.slice(0, 20) : "Архимаг",
+      profileStats, unlockedMageSkins, unlockedStaffSkins,
+      selectedMageSkin: unlockedMageSkins.includes(data.selectedMageSkin) ? data.selectedMageSkin : unlockedMageSkins[0],
+      selectedStaffSkin: unlockedStaffSkins.includes(data.selectedStaffSkin) ? data.selectedStaffSkin : unlockedStaffSkins[0],
+      daily
+    };
+  } catch {
+    return null;
+  }
+}
+function getCloudStorage() {
+  try {
+    if (TG_APP?.initData && TG_APP.isVersionAtLeast?.("6.9")) return TG_APP.CloudStorage;
+  } catch {}
+  return null;
+}
+function loadProfile() {
+  let local = null;
+  try { local = readSave(window.localStorage.getItem(LOCAL_SAVE_KEY)); } catch {}
+  const cloud = getCloudStorage();
+  if (!cloud) return Promise.resolve(local);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (raw) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      const remote = readSave(raw);
+      if (remote && (!local || remote.savedAt > local.savedAt)) {
+        try { window.localStorage.setItem(LOCAL_SAVE_KEY, raw); } catch {}
+        resolve(remote);
+      } else {
+        resolve(local);
+      }
+    };
+    const timer = setTimeout(finish, 2000);
+    try { cloud.getItem(SAVE_KEY, (error, raw) => finish(error ? null : raw)); } catch { finish(); }
+  });
+}
+// Coalesce cloud writes while a request is pending; local saves are immediate.
+let pendingCloudSave = null;
+let cloudWriteTimer = null;
+let cloudWriteInFlight = false;
+function queueCloudSave(raw) {
+  const cloud = getCloudStorage();
+  if (!cloud || raw.length > 4096) return;
+  pendingCloudSave = raw;
+  if (cloudWriteTimer !== null || cloudWriteInFlight) return;
+  const flush = () => {
+    cloudWriteTimer = null;
+    const value = pendingCloudSave;
+    pendingCloudSave = null;
+    cloudWriteInFlight = true;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timeout);
+      cloudWriteInFlight = false;
+      if (pendingCloudSave !== null) cloudWriteTimer = setTimeout(flush, 500);
+    };
+    const timeout = setTimeout(finish, 5000);
+    try { cloud.setItem(SAVE_KEY, value, finish); } catch { finish(); }
+  };
+  cloudWriteTimer = setTimeout(flush, 500);
+}
+function ProfileLoader() {
+  const [profile, setProfile] = useState(undefined);
+  useEffect(() => {
+    let active = true;
+    loadProfile().then((save) => { if (active) setProfile(save); });
+    return () => { active = false; };
+  }, []);
+  return profile === undefined
+    ? jsx("div", { role: "status", className: "p-5 text-slate-100 bg-[#070b14] min-h-[100dvh]", children: "Загрузка профиля…" })
+    : jsx(ArenaWidget, { initialSave: profile });
+}
+function App() {
+  return jsx(ErrorBoundary, { FallbackComponent, children: jsx(ProfileLoader, {}) });
+}
+function ArenaWidget({ initialSave }) {
   const containerRef = useRef(null);
   const svgRef = useRef(null);
   const [width, setWidth] = useState(652);
-  const [isPlaying, setIsPlaying] = useState(
-    () => typeof window !== "undefined" ? !window.matchMedia("(prefers-reduced-motion: reduce)").matches : true
+  const [reducedMotion, setReducedMotion] = useState(
+    () => window.matchMedia("(prefers-reduced-motion: reduce)").matches
   );
+  const reducedMotionRef = useRef(reducedMotion);
+  reducedMotionRef.current = reducedMotion;
   const [, setFrameTick] = useState(0);
-  const isPlayingRef = useRef(isPlaying);
   const lastTimeRef = useRef(performance.now());
   const [wave, setWave] = useState(1);
   const currentWaveConfig = getEnemyForWave(wave);
@@ -2564,32 +2672,21 @@ function ArenaWidget() {
   });
   const [gold, setGold] = useState(0);
   const [goldEarnedInRun, setGoldEarnedInRun] = useState(0);
-  const [dummyGold, setDummyGold] = useState(0);
-  const [xp, setXp] = useState(0);
-  const [level, setLevel] = useState(1);
-  const [prestige, setPrestige] = useState(0);
-  const [playerName, setPlayerName] = useState("Архимаг");
-  const [profileStats, setProfileStats] = useState({
-    runsCompleted: 0,
-    totalKills: 0,
-    bestWave: 1,
-    bestTowerFloor: 0,
-    bossesDefeated: 0,
-    totalDamageDealt: 0,
-    successfulParries: 0,
-    spellCastCounts: {},
-    totalGoldEarned: 0,
-    totalXpEarned: 0
-  });
-  const [unlockedMageSkins, setUnlockedMageSkins] = useState(["astral"]);
-  const [unlockedStaffSkins, setUnlockedStaffSkins] = useState(["sapphire"]);
+  const [dummyGold, setDummyGold] = useState(initialSave?.dummyGold ?? 0);
+  const [xp, setXp] = useState(initialSave?.xp ?? 0);
+  const [level, setLevel] = useState(initialSave?.level ?? 1);
+  const [prestige, setPrestige] = useState(initialSave?.prestige ?? 0);
+  const [playerName, setPlayerName] = useState(initialSave?.playerName ?? "Архимаг");
+  const [profileStats, setProfileStats] = useState(initialSave?.profileStats ?? DEFAULT_PROFILE_STATS);
+  const [unlockedMageSkins, setUnlockedMageSkins] = useState(initialSave?.unlockedMageSkins ?? ["astral"]);
+  const [unlockedStaffSkins, setUnlockedStaffSkins] = useState(initialSave?.unlockedStaffSkins ?? ["sapphire"]);
   const [lastRunSummary, setLastRunSummary] = useState(null);
   const [confirmExitOpen, setConfirmExitOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [artifacts, setArtifacts] = useState(0);
   const [gameMode, setGameMode] = useState(null);
-  const [selectedMageSkin, setSelectedMageSkin] = useState("astral");
-  const [selectedStaffSkin, setSelectedStaffSkin] = useState("sapphire");
+  const [selectedMageSkin, setSelectedMageSkin] = useState(initialSave?.selectedMageSkin ?? "astral");
+  const [selectedStaffSkin, setSelectedStaffSkin] = useState(initialSave?.selectedStaffSkin ?? "sapphire");
   const [selectedContract, setSelectedContract] = useState("none");
   const [menuSubView, setMenuSubView] = useState("modes");
   const [towerForkOffer, setTowerForkOffer] = useState(null);
@@ -2626,80 +2723,48 @@ function ArenaWidget() {
   const [bossPhaseTwo, setBossPhaseTwo] = useState(false);
   const [holdChargeRatio, setHoldChargeRatio] = useState(0);
   const [dailyOpen, setDailyOpen] = useState(false);
-  const [dailyProgress, setDailyProgress] = useState({
-    parry_master: 0,
-    combo_weaver: 0,
-    wave_slayer: 0
-  });
-  const [dailyClaimed, setDailyClaimed] = useState({
-    parry_master: false,
-    combo_weaver: false,
-    wave_slayer: false
-  });
+  const [daily, setDaily] = useState(() => initialSave?.daily ?? freshDaily(localDay()));
+  const { progress: dailyProgress, claimed: dailyClaimed } = daily;
   const [bossChest, setBossChest] = useState(null);
-  const storageLoadedRef = useRef(false);
-
-  // Загрузка сохранения из Telegram CloudStorage при запуске
   useEffect(() => {
-    const store = window.__tgStorage;
-    if (!store) {
-      storageLoadedRef.current = true;
-      return;
-    }
-    store.get("grimoire_abyss_save_v1", (raw) => {
-      if (raw) {
-        try {
-          const data = JSON.parse(raw);
-          if (typeof data.dummyGold === "number") setDummyGold(data.dummyGold);
-          if (typeof data.xp === "number") setXp(data.xp);
-          if (typeof data.level === "number") setLevel(data.level);
-          if (typeof data.prestige === "number") setPrestige(data.prestige);
-          if (typeof data.playerName === "string") setPlayerName(data.playerName);
-          if (data.profileStats) setProfileStats((prev) => ({ ...prev, ...data.profileStats }));
-          if (Array.isArray(data.unlockedMageSkins)) setUnlockedMageSkins(data.unlockedMageSkins);
-          if (Array.isArray(data.unlockedStaffSkins)) setUnlockedStaffSkins(data.unlockedStaffSkins);
-          if (typeof data.selectedMageSkin === "string") setSelectedMageSkin(data.selectedMageSkin);
-          if (typeof data.selectedStaffSkin === "string") setSelectedStaffSkin(data.selectedStaffSkin);
-          if (data.dailyProgress) setDailyProgress((prev) => ({ ...prev, ...data.dailyProgress }));
-          if (data.dailyClaimed) setDailyClaimed((prev) => ({ ...prev, ...data.dailyClaimed }));
-        } catch (e) {}
-      }
-      storageLoadedRef.current = true;
+    const refresh = () => {
+      const day = localDay();
+      setDaily((prev) => prev.date === day ? prev : freshDaily(day));
+    };
+    const timer = window.setInterval(refresh, 15000);
+    window.addEventListener("focus", refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, []);
+  const advanceDaily = useCallback((id, change) => {
+    const day = localDay();
+    const target = DAILY_CHALLENGES.find((challenge) => challenge.id === id).target;
+    setDaily((prev) => {
+      const base = day === prev.date ? prev : freshDaily(day);
+      const progress = Math.min(target, change(base.progress[id]));
+      return progress === base.progress[id] ? base : { ...base, progress: { ...base.progress, [id]: progress } };
     });
   }, []);
-
-  // Автосохранение при изменении прогресса
+  const lastSavedContent = useRef(null);
+  const lastSaveTime = useRef(initialSave?.savedAt ?? 0);
   useEffect(() => {
-    if (!storageLoadedRef.current || !window.__tgStorage) return;
     const payload = {
-      dummyGold,
-      xp,
-      level,
-      prestige,
-      playerName,
-      profileStats,
-      unlockedMageSkins,
-      unlockedStaffSkins,
-      selectedMageSkin,
-      selectedStaffSkin,
-      dailyProgress,
-      dailyClaimed
+      dummyGold, xp, level, prestige, playerName, profileStats,
+      unlockedMageSkins, unlockedStaffSkins, selectedMageSkin, selectedStaffSkin,
+      dailyDate: daily.date, dailyProgress, dailyClaimed
     };
-    window.__tgStorage.set("grimoire_abyss_save_v1", payload);
-  }, [
-    dummyGold,
-    xp,
-    level,
-    prestige,
-    playerName,
-    profileStats,
-    unlockedMageSkins,
-    unlockedStaffSkins,
-    selectedMageSkin,
-    selectedStaffSkin,
-    dailyProgress,
-    dailyClaimed
-  ]);
+    const content = JSON.stringify(payload);
+    const previous = lastSavedContent.current;
+    lastSavedContent.current = content;
+    if (previous === null || previous === content) return;
+    lastSaveTime.current = Math.max(Date.now(), lastSaveTime.current + 1);
+    const raw = JSON.stringify({ ...payload, savedAt: lastSaveTime.current });
+    try { window.localStorage.setItem(LOCAL_SAVE_KEY, raw); } catch {}
+    queueCloudSave(raw);
+  }, [dummyGold, xp, level, prestige, playerName, profileStats, unlockedMageSkins,
+      unlockedStaffSkins, selectedMageSkin, selectedStaffSkin, daily]);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const audioRef = useRef(null);
   if (!audioRef.current) {
@@ -2735,12 +2800,27 @@ function ArenaWidget() {
   const [leechTimer, setLeechTimer] = useState(0);
   const [minions, setMinions] = useState([]);
   const isDrawingRef = useRef(false);
+  const activePointerRef = useRef(null);
   const strokePointsRef = useRef([]);
   const strokeBreaksRef = useRef([]);
   const multiStrokeTimerRef = useRef(null);
   const strokeStartTimeRef = useRef(0);
   const pointerPosRef = useRef(null);
   const lastMageTapTimeRef = useRef(0);
+  const clearStroke = useCallback(() => {
+    if (multiStrokeTimerRef.current !== null) {
+      window.clearTimeout(multiStrokeTimerRef.current);
+      multiStrokeTimerRef.current = null;
+    }
+    isDrawingRef.current = false;
+    activePointerRef.current = null;
+    strokePointsRef.current = [];
+    strokeBreaksRef.current = [];
+    strokeStartTimeRef.current = 0;
+    pointerPosRef.current = null;
+    lastMageTapTimeRef.current = 0;
+    setHoldChargeRatio(0);
+  }, []);
   const simRef = useRef({
     time: 0,
     enemyAttackTimer: 1.5,
@@ -2844,13 +2924,23 @@ function ArenaWidget() {
     audioRef.current?.setShopMode(matchState === "shop");
   }, [matchState]);
   useEffect(() => {
+    const audio = audioRef.current;
+    const unlock = (event) => {
+      if (!event.isTrusted) return;
+      audio.unlocked = true;
+      audio.ensureContext();
+      audio.startMusic();
+    };
+    const events = ["pointerdown", "pointerup", "click", "keydown"];
+    events.forEach((event) => document.addEventListener(event, unlock, true));
     return () => {
-      audioRef.current?.stopMusic();
+      events.forEach((event) => document.removeEventListener(event, unlock, true));
+      audio.stopMusic();
     };
   }, []);
   useEffect(() => {
     const el = containerRef.current;
-    if (!el) return;
+    if (!el || !window.ResizeObserver) return;
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
         const w = Math.floor(entry.contentRect.width);
@@ -2863,7 +2953,7 @@ function ArenaWidget() {
   useEffect(() => {
     if (typeof window === "undefined") return;
     const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const onChange = (e) => setIsPlaying(!e.matches);
+    const onChange = (e) => setReducedMotion(e.matches);
     mq.addEventListener?.("change", onChange);
     const onFsChange = () => {
       setIsFullscreen(Boolean(document.fullscreenElement));
@@ -2892,6 +2982,7 @@ function ArenaWidget() {
   const charCenterY = groundY - height * 0.17;
   const spawnParticles = useCallback(
     (x, y, color, count) => {
+      if (reducedMotionRef.current) return;
       const sim2 = simRef.current;
       const cappedCount = Math.min(count, 10);
       if (sim2.particles.length > 34) {
@@ -2984,6 +3075,24 @@ function ArenaWidget() {
         );
         return;
       }
+      if (spell.id !== "parry" && stateRef.current.turnPhase !== "player") {
+        spawnFloatingText(
+          pX,
+          cY - h * 0.22,
+          "Ход врага! Рисуйте (|) для парирования!",
+          "#fde047"
+        );
+        return;
+      }
+      const incomingProj = spell.id === "parry" ? sim2.projectiles.find(
+        (proj) => !proj.fromPlayer && proj.progress >= 0 && proj.progress < 0.96
+      ) : null;
+      const isEnemyCountering = stateRef.current.turnPhase === "enemy_counter" &&
+        stateRef.current.enemyFreezeTimer <= 0 && sim2.enemyQueuedAttacks > 0;
+      if (spell.id === "parry" && !incomingProj && !isEnemyCountering) {
+        spawnFloatingText(pX + 18, cY - h * 0.18, "Парируйте в ответный ход врага (|)", "#fda4af");
+        return;
+      }
       const effectiveManaCost = isAoeCharged ? Math.round(spell.manaCost * 1.35) : spell.manaCost;
       if (stateRef.current.playerMana < effectiveManaCost) {
         spawnFloatingText(
@@ -3020,85 +3129,58 @@ function ArenaWidget() {
       }));
       setComboCount(nextCombo);
       setComboTimer(COMBO_WINDOW_SEC);
-      setDailyProgress((prev) => ({
-        ...prev,
-        combo_weaver: Math.max(prev.combo_weaver, nextCombo)
-      }));
+      if (stateRef.current.gameMode !== "training") {
+        advanceDaily("combo_weaver", (value) => Math.max(value, nextCombo));
+      }
       if (spell.id === "parry") {
-        const isEnemyCountering = stateRef.current.turnPhase === "enemy_counter" && stateRef.current.enemyFreezeTimer <= 0;
-        const incomingProj = sim2.projectiles.find(
-          (p) => !p.fromPlayer && p.progress >= 0 && p.progress < 0.96
-        );
-        if (incomingProj || isEnemyCountering) {
-          const activeWave = getEnemyForWave(stateRef.current.wave);
-          const baseReflected = incomingProj ? incomingProj.damage : activeWave.damage;
-          const reflectedDmg = Math.max(1, Math.round(baseReflected * 0.5));
-          const manaRestore = Math.round(stateRef.current.maxPlayerMana * 0.5);
-          if (incomingProj) {
-            sim2.projectiles = sim2.projectiles.filter(
-              (p) => p.id !== incomingProj.id
-            );
-          } else {
-            sim2.enemyQueuedAttacks = Math.max(0, sim2.enemyQueuedAttacks - 1);
-            if (sim2.enemyQueuedAttacks === 0) {
-              setTurnPhase("player");
-              setPlayerActionsRemaining(1);
-            }
-          }
-          setParryCooldownTurns(2);
-          sim2.projectiles.push({
-            id: sim2.nextEntityId++,
-            spellId: "parry",
-            fromPlayer: true,
-            x: incomingProj ? incomingProj.x : pX + w * 0.08,
-            y: incomingProj ? incomingProj.y : cY - 8,
-            startX: incomingProj ? incomingProj.x : pX + w * 0.08,
-            startY: incomingProj ? incomingProj.y : cY - 8,
-            targetX: eX - w * 0.04,
-            targetY: cY - 8,
-            progress: 0,
-            speedMult: 2.9,
-            color: "#fde047",
-            secondaryColor: "#fef9c3",
-            damage: reflectedDmg,
-            isReflected: true
-          });
-          setParryWindowTimer(0.65);
-          setPlayerMana(
-            (m) => Math.min(stateRef.current.maxPlayerMana, m + manaRestore)
-          );
-          setDailyProgress((prev) => ({
-            ...prev,
-            parry_master: prev.parry_master + 1
-          }));
-          setProfileStats((prev) => ({
-            ...prev,
-            successfulParries: prev.successfulParries + 1
-          }));
-          spawnParticles(pX + 26, cY - 6, "#fde047", 12);
-          spawnFloatingText(
-            pX + 18,
-            cY - h * 0.22,
-            iso(`Парирование! +${fmt(manaRestore, 0)} м.`),
-            "#fef08a"
+        const activeWave = getEnemyForWave(stateRef.current.wave);
+        const baseReflected = incomingProj ? incomingProj.damage : activeWave.damage;
+        const reflectedDmg = Math.max(1, Math.round(baseReflected * 0.5));
+        const manaRestore = Math.round(stateRef.current.maxPlayerMana * 0.5);
+        if (incomingProj) {
+          sim2.projectiles = sim2.projectiles.filter(
+            (p) => p.id !== incomingProj.id
           );
         } else {
-          spawnParticles(pX + 24, cY, "#94a3b8", 6);
-          spawnFloatingText(
-            pX + 18,
-            cY - h * 0.18,
-            "Ваш ход! Парируйте в ответный ход врага (!)",
-            "#fda4af"
-          );
+          sim2.enemyQueuedAttacks = Math.max(0, sim2.enemyQueuedAttacks - 1);
+          if (sim2.enemyQueuedAttacks === 0) {
+            setTurnPhase("player");
+            setPlayerActionsRemaining(1);
+          }
         }
-        return;
-      }
-      if (stateRef.current.turnPhase !== "player") {
+        setParryCooldownTurns(2);
+        sim2.projectiles.push({
+          id: sim2.nextEntityId++,
+          spellId: "parry",
+          fromPlayer: true,
+          x: incomingProj ? incomingProj.x : pX + w * 0.08,
+          y: incomingProj ? incomingProj.y : cY - 8,
+          startX: incomingProj ? incomingProj.x : pX + w * 0.08,
+          startY: incomingProj ? incomingProj.y : cY - 8,
+          targetX: eX - w * 0.04,
+          targetY: cY - 8,
+          progress: 0,
+          speedMult: 2.9,
+          color: "#fde047",
+          secondaryColor: "#fef9c3",
+          damage: reflectedDmg,
+          isReflected: true
+        });
+        setParryWindowTimer(0.65);
+        setPlayerMana(
+          (m) => Math.min(stateRef.current.maxPlayerMana, m + manaRestore)
+        );
+        advanceDaily("parry_master", (value) => value + 1);
+        setProfileStats((prev) => ({
+          ...prev,
+          successfulParries: prev.successfulParries + 1
+        }));
+        spawnParticles(pX + 26, cY - 6, "#fde047", 12);
         spawnFloatingText(
-          pX,
+          pX + 18,
           cY - h * 0.22,
-          "Ход врага! Рисуйте (|) для парирования!",
-          "#fde047"
+          iso(`Парирование! +${fmt(manaRestore, 0)} м.`),
+          "#fef08a"
         );
         return;
       }
@@ -3277,16 +3359,13 @@ function ArenaWidget() {
         spawnParticles(pX + w * 0.06, cY - 6, staffColor, 10);
       }
     },
-    [spawnFloatingText, spawnParticles]
+    [spawnFloatingText, spawnParticles, advanceDaily]
   );
   useEffect(() => {
-    isPlayingRef.current = isPlaying;
-    if (!isPlaying) return;
     lastTimeRef.current = performance.now();
     let frameId;
     const tick = (now) => {
-      if (!isPlayingRef.current) return;
-      const delta = Math.min((now - lastTimeRef.current) / 1e3, 0.1);
+      const delta = Math.max(0, Math.min((now - lastTimeRef.current) / 1e3, 0.1));
       lastTimeRef.current = now;
       const sim2 = simRef.current;
       sim2.time += delta;
@@ -3311,12 +3390,65 @@ function ArenaWidget() {
       const pX = w * 0.17;
       const eX = w * 0.83;
       const cY = h * 0.83 - h * 0.17;
-      if (stateRef.current.matchState === "active") {
+      const state = stateRef.current;
+      const waveCfg = getEnemyForWave(state.wave);
+      let battleActive = state.gameMode !== null && state.matchState === "active";
+      let nextEnemyHp = state.enemyHp;
+      let nextPlayerHp = state.playerHp;
+      let nextShield = state.playerShield;
+      let nextMinions = state.minions;
+      let scrollsRemaining = state.resurrectionScrolls;
+      let parryRemaining = Math.max(0, state.parryWindowTimer - delta);
+      const hitEnemy = (damage, x, y) => {
+        if (!battleActive) return;
+        nextEnemyHp = Math.max(0, nextEnemyHp - damage);
+        if (nextEnemyHp > 0) return;
+        battleActive = false;
+        clearStroke();
+        const isBoss = waveCfg.archetype.isBoss;
+        const baseReward = (isBoss ? 55 : state.isEliteAmbush ? 42 : 18) + state.wave * 3;
+        const goldMult = (1 + state.activeStaffSkin.goldBonus) * (state.gameMode === "tower" ? state.activeContract.goldMult : 1);
+        const reward = Math.round(baseReward * goldMult);
+        setGold((g) => g + reward);
+        setGoldEarnedInRun((earned) => earned + reward);
+        if (state.isEliteAmbush) {
+          setArtifacts((a) => a + 1);
+          setIsEliteAmbush(false);
+        }
+        if (state.gameMode === "tower" && state.wave % 3 === 0) {
+          const buffs = [...TOWER_BUFFS].sort(() => Math.random() - 0.5);
+          setTowerBuffOffer(buffs.slice(0, 2));
+        } else {
+          setTowerBuffOffer(null);
+        }
+        setTowerForkOffer(state.gameMode === "tower" && state.wave % 2 === 0 && !isBoss ? "pending" : null);
+        if (isBoss) {
+          const index = Math.max(0, Math.floor(state.wave / 7) - 1) % ARTIFACT_NAMES.length;
+          setBossChest({ opened: false, artifactName: ARTIFACT_NAMES[index], bonusGold: 45 + state.wave * 5 });
+          setShopTab("artifacts");
+          setProfileStats((prev) => ({ ...prev, bossesDefeated: prev.bossesDefeated + 1 }));
+        } else {
+          setBossChest(null);
+          setShopTab("upgrades");
+        }
+        setMatchState("shop");
+        setRoundWins((wins) => wins + 1);
+        advanceDaily("wave_slayer", (value) => value + 1);
+        setEnemyFreezeTimer(0);
+        nextMinions = [];
+        parryRemaining = 0;
+        setSealedSpellId(null);
+        setSealTimer(0);
+        setLeechTimer(0);
+        audioRef.current?.playWaveClear();
+        spawnFloatingText(x, y - h * 0.26,
+          isBoss ? iso(`+${fmt(reward, 0)} зол. и Сундук Босса!`) : iso(`+${fmt(reward, 0)} золота!`),
+          "#fde047");
+      };
+      if (battleActive) {
         if (isDrawingRef.current && strokeStartTimeRef.current > 0) {
           const heldSec = (now - strokeStartTimeRef.current) / 1e3;
           setHoldChargeRatio(Math.min(1, heldSec / 1));
-        } else if (holdChargeRatio > 0) {
-          setHoldChargeRatio(0);
         }
         if (stateRef.current.potionBuffTimer > 0) {
           setPotionBuffTimer((prev) => Math.max(0, prev - delta));
@@ -3352,9 +3484,6 @@ function ArenaWidget() {
             setSealedSpellId(null);
           }
         }
-        if (stateRef.current.parryWindowTimer > 0) {
-          setParryWindowTimer((prev) => Math.max(0, prev - delta));
-        }
         if (stateRef.current.leechTimer > 0) {
           const nextLeech = Math.max(0, stateRef.current.leechTimer - delta);
           setLeechTimer(nextLeech);
@@ -3363,9 +3492,7 @@ function ArenaWidget() {
             sim2.leechTickTimer = 1;
             const drainDmg = Math.round(14 * stateRef.current.spellPowerMult);
             const drainHeal = Math.round(8 * stateRef.current.spellPowerMult);
-            setPlayerHp(
-              (hp) => Math.min(stateRef.current.maxPlayerHp, hp + drainHeal)
-            );
+            nextPlayerHp = Math.min(state.maxPlayerHp, nextPlayerHp + drainHeal);
             setProfileStats((prev) => ({
               ...prev,
               totalDamageDealt: prev.totalDamageDealt + drainDmg
@@ -3384,60 +3511,11 @@ function ArenaWidget() {
               iso(`−${fmt(drainDmg, 0)}`),
               "#fb7185"
             );
-            setEnemyHp((prev) => {
-              const nextHp = Math.max(0, prev - drainDmg);
-              if (nextHp === 0 && stateRef.current.matchState === "active") {
-                const isBoss = waveCfg.archetype.isBoss;
-                const reward = (isBoss ? 55 : 18) + stateRef.current.wave * 3;
-                setGold((g) => g + reward);
-                setGoldEarnedInRun((ge) => ge + reward);
-                if (stateRef.current.gameMode === "tower" && stateRef.current.wave % 3 === 0) {
-                  const shuffledBuffs = [...TOWER_BUFFS].sort(
-                    () => Math.random() - 0.5
-                  );
-                  setTowerBuffOffer(shuffledBuffs.slice(0, 2));
-                } else {
-                  setTowerBuffOffer(null);
-                }
-                if (isBoss) {
-                  const artName = ARTIFACT_NAMES[Math.max(0, Math.floor(stateRef.current.wave / 7) - 1) % ARTIFACT_NAMES.length];
-                  setBossChest({
-                    opened: false,
-                    artifactName: artName,
-                    bonusGold: 45 + stateRef.current.wave * 5
-                  });
-                  setShopTab("artifacts");
-                } else {
-                  setBossChest(null);
-                  setShopTab("upgrades");
-                }
-                setMatchState("shop");
-                setRoundWins((wins) => wins + 1);
-                if (isBoss) {
-                  setProfileStats((prev2) => ({
-                    ...prev2,
-                    bossesDefeated: prev2.bossesDefeated + 1
-                  }));
-                }
-                setDailyProgress((dp) => ({
-                  ...dp,
-                  wave_slayer: dp.wave_slayer + 1
-                }));
-                setEnemyFreezeTimer(0);
-                setMinions([]);
-                setSealedSpellId(null);
-                setSealTimer(0);
-                setLeechTimer(0);
-                sim2.projectiles = [];
-                audioRef.current?.playWaveClear();
-              }
-              return nextHp;
-            });
+            hitEnemy(drainDmg, eX, cY);
           }
         }
       }
-      const waveCfg = getEnemyForWave(stateRef.current.wave);
-      if (stateRef.current.matchState === "active") {
+      if (battleActive) {
         if (waveCfg.archetype.isBoss && !stateRef.current.bossPhaseTwo && stateRef.current.enemyHp > 0 && stateRef.current.enemyHp <= stateRef.current.enemyMaxHp * 0.5) {
           setBossPhaseTwo(true);
           sim2.screenShake = 10;
@@ -3594,6 +3672,7 @@ function ArenaWidget() {
       }
       const remainingProjectiles = [];
       for (const proj of sim2.projectiles) {
+        if (!battleActive) break;
         const speed = proj.speedMult ?? (proj.fromPlayer ? 2.45 : 1.55);
         proj.progress += delta * speed;
         if (proj.progress < 0) {
@@ -3610,7 +3689,7 @@ function ArenaWidget() {
             sim2.screenShake = proj.spellId === "storm" || proj.spellId === "rain" ? 9 : 6;
             audioRef.current?.playHit(false);
             spawnParticles(proj.targetX, proj.targetY, proj.color, 18);
-            const activeMinion = proj.targetMinionId ? stateRef.current.minions.find((m) => m.id === proj.targetMinionId) : stateRef.current.minions[0];
+            const activeMinion = proj.targetMinionId ? nextMinions.find((m) => m.id === proj.targetMinionId) : null;
             if (activeMinion && proj.damage > 0) {
               spawnFloatingText(
                 proj.targetX,
@@ -3618,11 +3697,8 @@ function ArenaWidget() {
                 iso(`−${fmt(proj.damage, 0)}`),
                 proj.secondaryColor
               );
-              setMinions(
-                (prev) => prev.map(
-                  (m) => m.id === activeMinion.id ? { ...m, hp: Math.max(0, m.hp - proj.damage) } : m
-                ).filter((m) => m.hp > 0)
-              );
+              nextMinions = nextMinions.map((m) => m.id === activeMinion.id
+                ? { ...m, hp: m.hp - proj.damage } : m).filter((m) => m.hp > 0);
               continue;
             }
             if (proj.freezeSec) {
@@ -3644,9 +3720,7 @@ function ArenaWidget() {
                   24,
                   Math.max(1, Math.round(proj.damage * proj.vampRatio))
                 );
-                setPlayerHp(
-                  (prevHp) => Math.min(stateRef.current.maxPlayerHp, prevHp + drained)
-                );
+                nextPlayerHp = Math.min(state.maxPlayerHp, nextPlayerHp + drained);
                 spawnFloatingText(
                   pX,
                   cY - h * 0.18,
@@ -3660,84 +3734,16 @@ function ArenaWidget() {
                 iso(`−${fmt(proj.damage, 0)}`),
                 proj.secondaryColor
               );
-              setEnemyHp((prev) => {
-                const next = Math.max(0, prev - proj.damage);
-                if (next === 0 && stateRef.current.matchState === "active") {
-                  const isBoss = waveCfg.archetype.isBoss;
-                  const baseReward = (isBoss ? 55 : stateRef.current.isEliteAmbush ? 42 : 18) + stateRef.current.wave * 3;
-                  const goldMult = (1 + stateRef.current.activeStaffSkin.goldBonus) * (stateRef.current.gameMode === "tower" ? stateRef.current.activeContract.goldMult : 1);
-                  const reward = Math.round(baseReward * goldMult);
-                  setGold((g) => g + reward);
-                  setGoldEarnedInRun((ge) => ge + reward);
-                  if (stateRef.current.isEliteAmbush) {
-                    setArtifacts((a) => a + 1);
-                    setIsEliteAmbush(false);
-                  }
-                  if (stateRef.current.gameMode === "tower" && stateRef.current.wave % 3 === 0) {
-                    const shuffledBuffs = [...TOWER_BUFFS].sort(
-                      () => Math.random() - 0.5
-                    );
-                    setTowerBuffOffer(shuffledBuffs.slice(0, 2));
-                  } else {
-                    setTowerBuffOffer(null);
-                  }
-                  if (stateRef.current.gameMode === "tower" && stateRef.current.wave % 2 === 0 && !isBoss) {
-                    setTowerForkOffer("pending");
-                  } else {
-                    setTowerForkOffer(null);
-                  }
-                  if (isBoss) {
-                    const artName = ARTIFACT_NAMES[Math.max(0, Math.floor(stateRef.current.wave / 7) - 1) % ARTIFACT_NAMES.length];
-                    setBossChest({
-                      opened: false,
-                      artifactName: artName,
-                      bonusGold: 45 + stateRef.current.wave * 5
-                    });
-                    setShopTab("artifacts");
-                  } else {
-                    setBossChest(null);
-                    setShopTab("upgrades");
-                  }
-                  setMatchState("shop");
-                  setRoundWins((wins) => wins + 1);
-                  if (isBoss) {
-                    setProfileStats((prev2) => ({
-                      ...prev2,
-                      bossesDefeated: prev2.bossesDefeated + 1
-                    }));
-                  }
-                  setDailyProgress((dp) => ({
-                    ...dp,
-                    wave_slayer: dp.wave_slayer + 1
-                  }));
-                  setEnemyFreezeTimer(0);
-                  setMinions([]);
-                  setSealedSpellId(null);
-                  setSealTimer(0);
-                  setLeechTimer(0);
-                  sim2.projectiles = [];
-                  audioRef.current?.playWaveClear();
-                  spawnFloatingText(
-                    proj.targetX,
-                    proj.targetY - h * 0.26,
-                    isBoss ? iso(`+${fmt(reward, 0)} зол. и Сундук Босса!`) : iso(`+${fmt(reward, 0)} золота!`),
-                    "#fde047"
-                  );
-                }
-                return next;
-              });
+              hitEnemy(proj.damage, proj.targetX, proj.targetY);
             }
-          } else if (stateRef.current.parryWindowTimer > 0) {
+          } else if (parryRemaining > 0) {
             const reflectedDmg = Math.max(1, Math.round(proj.damage * 0.5));
-            const manaRestore = Math.round(stateRef.current.maxPlayerMana * 0.5);
-            setParryWindowTimer(0);
+            const manaRestore = Math.round(state.maxPlayerMana * 0.5);
+            parryRemaining = 0;
             setPlayerMana(
               (m) => Math.min(stateRef.current.maxPlayerMana, m + manaRestore)
             );
-            setDailyProgress((dp) => ({
-              ...dp,
-              parry_master: dp.parry_master + 1
-            }));
+            advanceDaily("parry_master", (value) => value + 1);
             setProfileStats((prev) => ({
               ...prev,
               successfulParries: prev.successfulParries + 1
@@ -3772,55 +3778,44 @@ function ArenaWidget() {
             sim2.screenShake = 6;
             audioRef.current?.playHit(true);
             spawnParticles(proj.targetX, proj.targetY, "#f43f5e", 16);
-            setPlayerShield((prevShield) => {
-              const absorbed = Math.min(prevShield, proj.damage);
-              const leftover = proj.damage - absorbed;
-              if (absorbed > 0) {
-                spawnFloatingText(
-                  proj.targetX + 12,
-                  proj.targetY - h * 0.2,
-                  iso(`Щит −${fmt(absorbed, 0)}`),
-                  "#99f6e4"
-                );
+            const absorbed = Math.min(nextShield, proj.damage);
+            nextShield -= absorbed;
+            const leftover = proj.damage - absorbed;
+            if (absorbed > 0) {
+              spawnFloatingText(proj.targetX + 12, proj.targetY - h * 0.2,
+                iso(`Щит −${fmt(absorbed, 0)}`), "#99f6e4");
+            }
+            if (leftover > 0) {
+              spawnFloatingText(proj.targetX, proj.targetY - h * 0.14,
+                iso(`−${fmt(leftover, 0)}`), "#fecdd3");
+              nextPlayerHp = Math.max(0, nextPlayerHp - leftover);
+              if (nextPlayerHp === 0) {
+                if (scrollsRemaining > 0) {
+                  scrollsRemaining -= 1;
+                  setResurrectionScrolls(scrollsRemaining);
+                  nextPlayerHp = Math.round(state.maxPlayerHp * 0.65);
+                  nextShield = Math.min(90, nextShield + 30);
+                  spawnParticles(pX, cY, "#facc15", 26);
+                  spawnFloatingText(pX, cY - h * 0.24,
+                    iso(`Свиток воскрешения! +${fmt(nextPlayerHp, 0)} ОЗ`), "#fef08a");
+                } else {
+                  battleActive = false;
+                  clearStroke();
+                  setMatchState("defeat");
+                }
               }
-              if (leftover > 0) {
-                spawnFloatingText(
-                  proj.targetX,
-                  proj.targetY - h * 0.14,
-                  iso(`−${fmt(leftover, 0)}`),
-                  "#fecdd3"
-                );
-                setPlayerHp((prevHp) => {
-                  const nextHp = Math.max(0, prevHp - leftover);
-                  if (nextHp === 0 && stateRef.current.matchState === "active") {
-                    if (stateRef.current.resurrectionScrolls > 0) {
-                      setResurrectionScrolls((s) => Math.max(0, s - 1));
-                      const revivedHp = Math.round(
-                        stateRef.current.maxPlayerHp * 0.65
-                      );
-                      setPlayerShield((sh) => Math.min(90, sh + 30));
-                      spawnParticles(pX, cY, "#facc15", 26);
-                      spawnFloatingText(
-                        pX,
-                        cY - h * 0.24,
-                        iso(`Свиток воскрешения! +${fmt(revivedHp, 0)} ОЗ`),
-                        "#fef08a"
-                      );
-                      return revivedHp;
-                    }
-                    setMatchState("defeat");
-                  }
-                  return nextHp;
-                });
-              }
-              return prevShield - absorbed;
-            });
+            }
           }
         } else {
           remainingProjectiles.push(proj);
         }
       }
-      sim2.projectiles = remainingProjectiles;
+      if (nextEnemyHp !== state.enemyHp) setEnemyHp(nextEnemyHp);
+      if (nextPlayerHp !== state.playerHp) setPlayerHp(nextPlayerHp);
+      if (nextShield !== state.playerShield) setPlayerShield(nextShield);
+      if (nextMinions !== state.minions) setMinions(nextMinions);
+      if (parryRemaining !== state.parryWindowTimer) setParryWindowTimer(parryRemaining);
+      sim2.projectiles = battleActive ? remainingProjectiles : [];
       sim2.particles = sim2.particles.map((p) => ({
         ...p,
         x: p.x + p.vx * delta,
@@ -3838,7 +3833,7 @@ function ArenaWidget() {
     };
     frameId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frameId);
-  }, [isPlaying, spawnFloatingText, spawnParticles]);
+  }, [spawnFloatingText, spawnParticles, advanceDaily, clearStroke]);
   const spendGold = useCallback((amount) => {
     setGold((g) => Math.max(0, g - amount));
   }, []);
@@ -4210,10 +4205,11 @@ function ArenaWidget() {
     setGold(0);
     setGoldEarnedInRun(0);
     setArtifacts(0);
+    clearStroke();
     setGameMode(null);
     setMenuSubView("modes");
     audioRef.current?.playWaveClear();
-  }, [gameMode, goldEarnedInRun, roundWins, wave, xp, level, prestige]);
+  }, [gameMode, goldEarnedInRun, roundWins, wave, xp, level, prestige, clearStroke]);
   const unlockMageSkin = useCallback(
     (skin) => {
       if (unlockedMageSkins.includes(skin.id)) {
@@ -4278,12 +4274,19 @@ function ArenaWidget() {
   const rollbackTwoWaves = useCallback(() => {
     const targetWave = Math.max(1, wave - 2);
     const targetCfg = getEnemyForWave(targetWave);
+    const targetHp = gameMode === "tower" && selectedContract === "iron_foes" ? Math.round(targetCfg.maxHp * 1.35) : targetCfg.maxHp;
+    setIsEliteAmbush(false);
+    setTowerForkOffer(null);
+    setTowerBuffOffer(null);
+    setCursedAltarOffer(null);
+    setBossPhaseTwo(false);
+    setParryWindowTimer(0);
     setWave(targetWave);
     setPlayerHp(maxPlayerHp);
     setPlayerMana(maxPlayerMana);
     setPlayerShield(0);
-    setEnemyMaxHp(targetCfg.maxHp);
-    setEnemyHp(targetCfg.maxHp);
+    setEnemyMaxHp(targetHp);
+    setEnemyHp(targetHp);
     setEnemyFreezeTimer(0);
     setBossChest(null);
     setMinions([]);
@@ -4298,9 +4301,7 @@ function ArenaWidget() {
     setLastCastSpell(null);
     setComboCount(0);
     setComboTimer(0);
-    strokePointsRef.current = [];
-    strokeBreaksRef.current = [];
-    isDrawingRef.current = false;
+    clearStroke();
     simRef.current.projectiles = [];
     simRef.current.floatingTexts = [];
     simRef.current.particles = [];
@@ -4323,8 +4324,11 @@ function ArenaWidget() {
     setFrameTick((t) => t + 1);
   }, [
     wave,
+    gameMode,
+    selectedContract,
     maxPlayerHp,
     maxPlayerMana,
+    clearStroke,
     playerX,
     charCenterY,
     width,
@@ -4383,9 +4387,7 @@ function ArenaWidget() {
       setLastCastSpell(null);
       setComboCount(0);
       setComboTimer(0);
-      strokePointsRef.current = [];
-      strokeBreaksRef.current = [];
-      isDrawingRef.current = false;
+      clearStroke();
       simRef.current.projectiles = [];
       simRef.current.floatingTexts = [];
       simRef.current.particles = [];
@@ -4399,7 +4401,7 @@ function ArenaWidget() {
       simRef.current.enemyHitFlash = 0;
       setFrameTick((t) => t + 1);
     },
-    [gameMode, selectedMageSkin, selectedContract]
+    [gameMode, selectedMageSkin, selectedContract, clearStroke]
   );
   const selectGameMode = useCallback(
     (mode) => {
@@ -4414,9 +4416,9 @@ function ArenaWidget() {
   const claimDailyReward = useCallback(
     (id) => {
       const def = DAILY_CHALLENGES.find((c) => c.id === id);
-      if (!def || dailyClaimed[id]) return;
+      if (!def || daily.date !== localDay() || dailyClaimed[id]) return;
       if ((dailyProgress[id] ?? 0) < def.target) return;
-      setDailyClaimed((prev) => ({ ...prev, [id]: true }));
+      setDaily((prev) => ({ ...prev, claimed: { ...prev.claimed, [id]: true } }));
       setGold((g) => g + def.rewardGold);
       setGoldEarnedInRun((ge) => ge + def.rewardGold);
       if (def.rewardArtifacts) {
@@ -4437,7 +4439,7 @@ function ArenaWidget() {
         "#fef08a"
       );
     },
-    [dailyClaimed, dailyProgress, playerX, charCenterY, height, spawnParticles, spawnFloatingText]
+    [daily.date, dailyClaimed, dailyProgress, playerX, charCenterY, height, spawnParticles, spawnFloatingText]
   );
   const readyDailyCount = DAILY_CHALLENGES.filter(
     (c) => !dailyClaimed[c.id] && (dailyProgress[c.id] ?? 0) >= c.target
@@ -4452,11 +4454,10 @@ function ArenaWidget() {
       y: (e.clientY - rect.top) / rect.height * height
     };
   };
-  const commitStroke = useCallback(() => {
+  const commitStroke = useCallback((heldMs) => {
     const pts = strokePointsRef.current;
     const breaks = strokeBreaksRef.current;
-    const heldSec = strokeStartTimeRef.current > 0 ? (performance.now() - strokeStartTimeRef.current) / 1e3 : 0;
-    const isAoeCharged = heldSec >= 1;
+    const isAoeCharged = heldMs >= 1000;
     const recognized = classifyGesture(pts, unlockedSpells, breaks);
     const accuracy = computeGestureAccuracy(pts, recognized);
     strokePointsRef.current = [];
@@ -4470,7 +4471,7 @@ function ArenaWidget() {
     setFrameTick((t) => t + 1);
   }, [unlockedSpells, triggerSpell]);
   const handlePointerDown = (e) => {
-    if (e.target.closest("button")) return;
+    if (!e.isPrimary || e.button !== 0 || activePointerRef.current !== null || e.target.closest("button")) return;
     audioRef.current?.startMusic();
     if (matchState === "shop" && bossChest && !bossChest.opened) {
       const pt2 = getLocalCoords(e);
@@ -4487,6 +4488,7 @@ function ArenaWidget() {
       if (nowMs - lastMageTapTimeRef.current < 340) {
         lastMageTapTimeRef.current = 0;
         if (equippedPotions.some((s) => s !== null)) {
+          clearStroke();
           activateQuickPotion();
           return;
         }
@@ -4498,6 +4500,7 @@ function ArenaWidget() {
       window.clearTimeout(multiStrokeTimerRef.current);
       multiStrokeTimerRef.current = null;
     }
+    activePointerRef.current = e.pointerId;
     isDrawingRef.current = true;
     strokeStartTimeRef.current = performance.now();
     pointerPosRef.current = pt;
@@ -4508,7 +4511,7 @@ function ArenaWidget() {
     setFrameTick((t) => t + 1);
   };
   const handlePointerMove = (e) => {
-    if (!isDrawingRef.current) return;
+    if (activePointerRef.current !== e.pointerId) return;
     const pt = getLocalCoords(e);
     if (!pt) return;
     pointerPosRef.current = pt;
@@ -4516,14 +4519,14 @@ function ArenaWidget() {
     const last = pts[pts.length - 1];
     if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 3) {
       pts.push(pt);
-      if (!isPlaying) {
-        setFrameTick((t) => t + 1);
-      }
     }
   };
-  const handlePointerUp = () => {
-    if (!isDrawingRef.current) return;
+  const handlePointerUp = (e) => {
+    if (activePointerRef.current !== e.pointerId) return;
+    handlePointerMove(e);
+    activePointerRef.current = null;
     isDrawingRef.current = false;
+    const heldMs = performance.now() - strokeStartTimeRef.current;
     if (unlockedSpells.includes("leech") && strokeBreaksRef.current.length === 0 && strokePointsRef.current.length >= 2) {
       const pts = strokePointsRef.current;
       const straight = Math.hypot(
@@ -4536,20 +4539,23 @@ function ArenaWidget() {
       if (straight > 0.78) {
         multiStrokeTimerRef.current = window.setTimeout(() => {
           multiStrokeTimerRef.current = null;
-          commitStroke();
+          commitStroke(heldMs);
         }, 380);
         return;
       }
     }
-    commitStroke();
+    commitStroke(heldMs);
+  };
+  const handlePointerCancel = (e) => {
+    if (activePointerRef.current === e.pointerId) clearStroke();
   };
   const sim = simRef.current;
   const activeWaveCfg = getEnemyForWave(wave);
   const enemyArchetype = activeWaveCfg.archetype;
   const isEnemyFrozen = enemyFreezeTimer > 0;
-  const shakeX = sim.screenShake > 0 ? Math.sin(sim.time * 65) * sim.screenShake : 0;
-  const playerBob = Math.sin(sim.time * 3.2) * 3.5;
-  const enemyBob = isEnemyFrozen ? 0 : Math.sin(sim.time * 2.8 + 1.4) * 4;
+  const shakeX = !reducedMotion && sim.screenShake > 0 ? Math.sin(sim.time * 65) * sim.screenShake : 0;
+  const playerBob = reducedMotion ? 0 : Math.sin(sim.time * 3.2) * 3.5;
+  const enemyBob = reducedMotion || isEnemyFrozen ? 0 : Math.sin(sim.time * 2.8 + 1.4) * 4;
   const playerReach = sim.playerCastAnim > 0 ? 14 : 0;
   const enemyReach = !isEnemyFrozen && sim.enemyCastAnim > 0 ? -14 : 0;
   const strokePoints = strokePointsRef.current;
@@ -5078,7 +5084,6 @@ function ArenaWidget() {
             className: "relative w-full overflow-hidden border-b border-indigo-500/30 shadow-[0_6px_30px_rgba(14,165,233,0.12)] shrink-0",
             style: { backgroundColor: "#070b14" },
             children: [
-              /* @__PURE__ */ jsxs("div", { className: "absolute top-0 end-0 p-1.5 sm:p-3 z-10 flex items-center justify-end gap-1 pointer-events-none", children: [
               /* @__PURE__ */ jsxs(
                 "svg",
                 {
@@ -5091,7 +5096,8 @@ function ArenaWidget() {
                   onPointerDown: handlePointerDown,
                   onPointerMove: handlePointerMove,
                   onPointerUp: handlePointerUp,
-                  onPointerCancel: handlePointerUp,
+                  onPointerCancel: handlePointerCancel,
+                  onLostPointerCapture: handlePointerCancel,
                   className: "block w-full touch-none cursor-crosshair",
                   children: [
                     /* @__PURE__ */ jsxs("defs", { children: [
@@ -7194,397 +7200,6 @@ function ArenaWidget() {
   );
 }
 
-window.__WIDGET_ID__ = "gencode_widget_v3_hydrogen";
-window.__WIDGET_VERSION__ = "gencode.widget.v3.20260915";
-const ENGAGEMENT_LOGGING_LIB_VERSION = "1";
-const MAX_CAD_LEN = 960;
-let initialized = false;
-let mountTime = 0;
-let seqCounter = 0;
-let ttfiRecorded = false;
-let canvasTapCount = 0;
-let glanceableLogged = false;
-function getAllControls(root) {
-  try {
-    return Array.from(
-      root.querySelectorAll(
-        'input, select, textarea, button, [role="slider"], [role="radio"], [role="switch"], [role="combobox"], svg [class*="cursor-pointer"]'
-      )
-    );
-  } catch {
-    return [];
-  }
-}
-function classifyControl(el) {
-  try {
-    const tag = el.tagName.toLowerCase();
-    const role = el.getAttribute("role");
-    const type = (el.getAttribute("type") || "").toLowerCase();
-    const dataState = el.getAttribute("data-state");
-    if (type === "range" || role === "slider") return "slider";
-    if (tag === "select" || role === "combobox") return "select";
-    if (role === "radio" || role === "switch" || type === "checkbox" || type === "radio" || dataState === "on" || dataState === "off" || dataState === "checked" || dataState === "unchecked") {
-      return "toggle";
-    }
-    if (el.closest("svg") && (el.getAttribute("class") || "").includes("cursor-pointer")) return "hotspot";
-    if (tag === "button") return "button";
-    return "input";
-  } catch {
-    return "control";
-  }
-}
-function initGenWidgetEngagementLogging(wid = typeof window !== "undefined" ? window.__WIDGET_ID__ ?? "" : "", version = typeof window !== "undefined" ? window.__WIDGET_VERSION__ ?? "" : "") {
-  try {
-    if (initialized || typeof window === "undefined") return;
-    initialized = true;
-    mountTime = performance.now();
-    const sendSandboxLog = (action, kv) => {
-      try {
-        const parts = [
-          `ver:${version}`,
-          `tver:${ENGAGEMENT_LOGGING_LIB_VERSION}`
-        ];
-        for (const [k, v] of Object.entries(kv)) {
-          if (k === "ver" || k === "tver") continue;
-          if (v !== void 0 && v !== "") {
-            const cleanVal = String(v).replace(/[,:]/g, "_").slice(0, 64);
-            parts.push(`${k}:${cleanVal}`);
-          }
-        }
-        const cad = parts.join(",").slice(0, MAX_CAD_LEN);
-        const msg = {
-          jsonrpc: "2.0",
-          method: "log",
-          params: { action, wid, cad },
-          timestamp: Math.round(performance.now())
-        };
-        if (!window.__genwidget_beacons) window.__genwidget_beacons = [];
-        window.__genwidget_beacons.push(msg);
-        window.dispatchEvent(new CustomEvent("genwidget:log", { detail: msg }));
-        if (window.parent && window.parent !== window) {
-          window.parent.postMessage(
-            { jsonrpc: "2.0", method: "log", params: msg.params },
-            "*"
-          );
-        }
-      } catch {
-      }
-    };
-    let mountLogged = false;
-    let lastUserGestureTs = -1e4;
-    let visibleStartMs = null;
-    let accumulatedVisibleMs = 0;
-    let isInViewport = true;
-    const updateViewportState = (visible) => {
-      try {
-        isInViewport = visible;
-        if (isInViewport && document.visibilityState !== "hidden") {
-          if (visibleStartMs === null) visibleStartMs = performance.now();
-        } else if (visibleStartMs !== null) {
-          accumulatedVisibleMs += performance.now() - visibleStartMs;
-          visibleStartMs = null;
-        }
-      } catch {
-      }
-    };
-    window.addEventListener("message", (e) => {
-      try {
-        if (e.data && e.data.type === "HOST_VIEWPORT_STATE" && typeof e.data.inViewport === "boolean") {
-          updateViewportState(e.data.inViewport);
-        }
-      } catch {
-      }
-    });
-    const startGlanceableTimer = () => {
-      try {
-        const root = document.getElementById("root") || document.body;
-        if (typeof IntersectionObserver !== "undefined" && root) {
-          const io = new IntersectionObserver(
-            (entries) => {
-              try {
-                for (const entry of entries) {
-                  updateViewportState(entry.isIntersecting && entry.intersectionRect.height >= 180);
-                }
-              } catch {
-              }
-            },
-            { threshold: [0, 0.05, 0.1, 0.15, 0.25, 0.5] }
-          );
-          io.observe(root);
-        }
-        if (isInViewport && visibleStartMs === null) {
-          visibleStartMs = performance.now();
-        }
-        const checkDwell = setInterval(() => {
-          try {
-            if (glanceableLogged) {
-              clearInterval(checkDwell);
-              return;
-            }
-            const currentRun = isInViewport && document.visibilityState !== "hidden" && visibleStartMs !== null ? performance.now() - visibleStartMs : 0;
-            const totalVisible = Math.round(accumulatedVisibleMs + currentRun);
-            if (totalVisible >= 4e3) {
-              glanceableLogged = true;
-              clearInterval(checkDwell);
-              sendSandboxLog("dwell", {
-                milestone: "glanceable_4s",
-                dwell_ms: totalVisible
-              });
-            }
-          } catch {
-            clearInterval(checkDwell);
-          }
-        }, 250);
-      } catch {
-      }
-    };
-    const inspectMount = () => {
-      try {
-        if (mountLogged) return;
-        const root = document.getElementById("root");
-        if (!root || root.children.length === 0) return;
-        mountLogged = true;
-        sendSandboxLog("mount", {});
-        startGlanceableTimer();
-      } catch {
-      }
-    };
-    let mountObserver = null;
-    if (typeof MutationObserver !== "undefined") {
-      try {
-        mountObserver = new MutationObserver(() => {
-          try {
-            inspectMount();
-            if (mountLogged && mountObserver) mountObserver.disconnect();
-          } catch {
-          }
-        });
-        mountObserver.observe(document.documentElement, { childList: true, subtree: true });
-      } catch {
-      }
-    }
-    inspectMount();
-    let sliderTimer = null;
-    let activeSliderEl = null;
-    const recordControlInteraction = (ctrlEl) => {
-      try {
-        inspectMount();
-        const root = document.getElementById("root");
-        if (!root) return;
-        const controls = getAllControls(root);
-        const idx = Math.max(0, controls.indexOf(ctrlEl));
-        const ctrl = classifyControl(ctrlEl);
-        seqCounter++;
-        const now = performance.now();
-        const dwellMs = Math.round(now - mountTime);
-        const ttfiMs = !ttfiRecorded ? dwellMs : void 0;
-        ttfiRecorded = true;
-        sendSandboxLog("interact", {
-          ctrl,
-          idx,
-          seq: seqCounter,
-          ...ttfiMs !== void 0 ? { ttfi_ms: ttfiMs } : {},
-          dwell_ms: dwellMs
-        });
-      } catch {
-      }
-    };
-    const scheduleSliderInteraction = (ctrlEl) => {
-      try {
-        if (sliderTimer) clearTimeout(sliderTimer);
-        sliderTimer = setTimeout(() => {
-          try {
-            recordControlInteraction(ctrlEl);
-          } catch {
-          }
-        }, 180);
-      } catch {
-      }
-    };
-    if (typeof MutationObserver !== "undefined") {
-      try {
-        const radixSliderObserver = new MutationObserver((mutations) => {
-          try {
-            if (performance.now() - lastUserGestureTs > 1500) return;
-            for (const m of mutations) {
-              if (m.type === "attributes" && m.target instanceof Element && m.target.getAttribute("role") === "slider") {
-                scheduleSliderInteraction(m.target);
-                break;
-              }
-            }
-          } catch {
-          }
-        });
-        radixSliderObserver.observe(document.documentElement, {
-          attributes: true,
-          attributeFilter: ["aria-valuenow"],
-          subtree: true
-        });
-      } catch {
-      }
-    }
-    document.addEventListener(
-      "pointerdown",
-      (e) => {
-        try {
-          lastUserGestureTs = performance.now();
-          const rawTarget = e.target;
-          const target = rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement;
-          if (!target || typeof target.closest !== "function") return;
-          const sliderEl = target.closest('[role="slider"], input[type="range"]');
-          if (sliderEl) activeSliderEl = sliderEl;
-        } catch {
-        }
-      },
-      { capture: true, passive: true }
-    );
-    document.addEventListener(
-      "keydown",
-      (e) => {
-        try {
-          lastUserGestureTs = performance.now();
-          if (e.key === "ArrowUp" || e.key === "ArrowDown") {
-            const rawTarget = e.target;
-            const target = rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement;
-            const numInput = target?.closest?.('input[type="number"]');
-            if (numInput) scheduleSliderInteraction(numInput);
-          }
-        } catch {
-        }
-      },
-      { capture: true, passive: true }
-    );
-    document.addEventListener(
-      "pointerup",
-      () => {
-        try {
-          if (activeSliderEl) {
-            lastUserGestureTs = performance.now();
-            const el = activeSliderEl;
-            activeSliderEl = null;
-            scheduleSliderInteraction(el);
-          }
-        } catch {
-        }
-      },
-      { capture: true, passive: true }
-    );
-    document.addEventListener(
-      "input",
-      (e) => {
-        try {
-          lastUserGestureTs = performance.now();
-          const rawTarget = e.target;
-          const target = rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement;
-          if (!target || typeof target.closest !== "function") return;
-          const ctrlEl = target.closest(
-            'input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="reset"]), select, textarea, [role="slider"]'
-          );
-          if (!ctrlEl) return;
-          scheduleSliderInteraction(ctrlEl);
-        } catch {
-        }
-      },
-      { capture: true, passive: true }
-    );
-    document.addEventListener(
-      "click",
-      (e) => {
-        try {
-          lastUserGestureTs = performance.now();
-          const rawTarget = e.target;
-          const target = rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement;
-          if (!target || typeof target.closest !== "function") return;
-          const ctrlEl = target.closest(
-            'button, input[type="button"], input[type="submit"], input[type="reset"], input[type="checkbox"], input[type="radio"], [role="radio"], [role="switch"], [role="combobox"], svg [class*="cursor-pointer"]'
-          );
-          if (ctrlEl) {
-            recordControlInteraction(ctrlEl);
-            return;
-          }
-          const root = document.getElementById("root") || document.body;
-          if (!root) return;
-          const mouseEvent = e;
-          const rootRect = root.getBoundingClientRect();
-          const hitChip = target.closest(".gc-badge") || Array.from(root.querySelectorAll(".pointer-events-none, .gc-badge")).find((el) => {
-            try {
-              const r = el.getBoundingClientRect();
-              if (rootRect.width > 0 && rootRect.height > 0 && r.width >= rootRect.width * 0.85 && r.height >= rootRect.height * 0.85) {
-                return false;
-              }
-              return r.width > 0 && mouseEvent.clientX >= r.left && mouseEvent.clientX <= r.right && mouseEvent.clientY >= r.top && mouseEvent.clientY <= r.bottom;
-            } catch {
-              return false;
-            }
-          });
-          const isSvg = !!target.closest("svg");
-          const isCanvas = !!target.closest("canvas");
-          if (hitChip || isSvg || isCanvas) {
-            let domMutated = false;
-            let clickObserver = null;
-            if (isSvg && !hitChip && typeof MutationObserver !== "undefined") {
-              try {
-                clickObserver = new MutationObserver(() => {
-                  domMutated = true;
-                });
-                clickObserver.observe(root, {
-                  childList: true,
-                  subtree: true,
-                  characterData: true,
-                  attributes: true,
-                  attributeFilter: [
-                    "class",
-                    "fill",
-                    "stroke",
-                    "opacity",
-                    "aria-selected",
-                    "aria-pressed",
-                    "aria-expanded",
-                    "data-state",
-                    "data-active"
-                  ]
-                });
-              } catch {
-              }
-            }
-            setTimeout(() => {
-              try {
-                if (clickObserver) clickObserver.disconnect();
-                if (domMutated && isSvg && !hitChip) {
-                  seqCounter++;
-                  const now = performance.now();
-                  const dwellMs = Math.round(now - mountTime);
-                  const ttfiMs = !ttfiRecorded ? dwellMs : void 0;
-                  ttfiRecorded = true;
-                  sendSandboxLog("interact", {
-                    ctrl: "svg_node",
-                    idx: 0,
-                    seq: seqCounter,
-                    ...ttfiMs !== void 0 ? { ttfi_ms: ttfiMs } : {},
-                    dwell_ms: dwellMs
-                  });
-                } else if (canvasTapCount < 5) {
-                  canvasTapCount++;
-                  sendSandboxLog("canvas_tap", {
-                    target: hitChip ? "chip" : isCanvas ? "canvas" : "svg",
-                    tap_seq: canvasTapCount,
-                    dwell_ms: Math.round(performance.now() - mountTime)
-                  });
-                }
-              } catch {
-              }
-            }, 40);
-          }
-        } catch {
-        }
-      },
-      { capture: true, passive: true }
-    );
-  } catch {
-  }
-}
-
-initGenWidgetEngagementLogging();
 ReactDOM.createRoot(document.getElementById("root")).render(
   /* @__PURE__ */ jsx(React__default.StrictMode, { children: /* @__PURE__ */ jsx(App, {}) })
 );
@@ -11010,4 +10625,4 @@ input[type="date"]::-webkit-calendar-picker-indicator {
   initial-value: "";
 }
 
-</style></head><body class=""><div id="root"><div dir="ltr" lang="ru" class="w-full min-h-[100dvh] bg-[#070b14] text-slate-100 flex flex-col justify-between select-none overflow-x-hidden font-sans"><div class="relative w-full border-b border-indigo-500/30 bg-gradient-to-b from-[#091024] via-[#111936] to-[#070b14] p-3.5 sm:p-6 flex flex-col items-center justify-center text-center gap-2"><div class="w-full flex items-center justify-between gap-2"><div class="flex items-center gap-1.5 flex-wrap"><div class="gc-badge inline-flex items-center shrink-0 max-w-full overflow-hidden whitespace-nowrap text-ellipsis rounded-full px-2.5 py-0.5 text-xs font-medium transition-colors select-none shadow-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-card sm:text-xs bg-indigo-950/80 text-sky-300 border border-indigo-500/40"><span class="truncate">Архимаг · Престиж 0 · Ур. 1/50</span></div><div class="gc-badge inline-flex items-center shrink-0 max-w-full overflow-hidden whitespace-nowrap text-ellipsis rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors select-none shadow-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-card sm:text-xs bg-purple-950/50 text-purple-200 border-purple-500/40"><span class="truncate">0 / 5&nbsp;000 XP</span></div><div class="gc-badge inline-flex items-center shrink-0 max-w-full overflow-hidden whitespace-nowrap text-ellipsis rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors select-none shadow-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-card sm:text-xs bg-amber-950/40 text-amber-200 border-amber-500/40"><span class="truncate">Зол. манекена: 0</span></div></div><button class="gc-button font-sans whitespace-nowrap text-sm font-medium transition-colors cursor-pointer relative overflow-visible focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:pointer-events-none disabled:opacity-50 select-none shadow-none max-w-full after:absolute after:content-[&quot;&quot;] bg-secondary hover:bg-secondary-hover active:bg-secondary-hover/90 text-foreground border-border/30 h-9 w-9 rounded-full p-0 flex items-center justify-center after:-inset-1.5 shrink-0 border" aria-label="На весь экран"><span class="material-icons !text-base">fullscreen</span></button></div><h1 class="text-lg sm:text-3xl font-bold tracking-tight text-slate-100">Гримуар Бездны: Пошаговая Арена</h1><div class="grid grid-cols-2 sm:flex sm:flex-wrap items-center justify-center gap-1.5 w-full sm:w-auto mt-0.5"><button class="gc-button font-sans inline-flex items-center justify-center whitespace-nowrap font-medium transition-colors cursor-pointer relative overflow-visible focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:pointer-events-none disabled:opacity-50 select-none shadow-none max-w-full after:absolute after:inset-x-0 after:content-[&quot;&quot;] bg-primary text-primary-foreground border border-transparent hover:bg-primary-hover active:opacity-90 h-8 px-3 text-xs rounded-full after:-inset-y-2"><span class="material-icons !text-sm me-1">sports_esports</span>Режимы игры</button><button class="gc-button font-sans inline-flex items-center justify-center whitespace-nowrap font-medium transition-colors cursor-pointer relative overflow-visible focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:pointer-events-none disabled:opacity-50 select-none shadow-none max-w-full after:absolute after:inset-x-0 after:content-[&quot;&quot;] bg-card border border-border text-foreground hover:bg-muted active:bg-accent h-8 px-3 text-xs rounded-full after:-inset-y-2"><span class="material-icons !text-sm me-1">person</span>Профиль</button><button class="gc-button font-sans inline-flex items-center justify-center whitespace-nowrap font-medium transition-colors cursor-pointer relative overflow-visible focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:pointer-events-none disabled:opacity-50 select-none shadow-none max-w-full after:absolute after:inset-x-0 after:content-[&quot;&quot;] bg-card border border-border text-foreground hover:bg-muted active:bg-accent h-8 px-3 text-xs rounded-full after:-inset-y-2"><span class="material-icons !text-sm me-1">checkroom</span>Облики и Посохи</button><button class="gc-button font-sans inline-flex items-center justify-center whitespace-nowrap font-medium transition-colors cursor-pointer relative overflow-visible focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:pointer-events-none disabled:opacity-50 select-none shadow-none max-w-full after:absolute after:inset-x-0 after:content-[&quot;&quot;] bg-card border border-border text-foreground hover:bg-muted active:bg-accent h-8 px-3 text-xs rounded-full after:-inset-y-2"><span class="material-icons !text-sm me-1">menu_book</span>Рецепты рун</button><button class="gc-button font-sans inline-flex items-center justify-center whitespace-nowrap font-medium transition-colors cursor-pointer relative overflow-visible focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:pointer-events-none disabled:opacity-50 select-none shadow-none max-w-full after:absolute after:inset-x-0 after:content-[&quot;&quot;] bg-secondary hover:bg-secondary-hover active:bg-secondary-hover/90 text-foreground border-border/30 h-8 px-3 text-xs rounded-full after:-inset-y-2 col-span-2 border"><span class="material-icons !text-sm me-1 text-emerald-400">fitness_center</span>Тренировочный манекен (+2 зол./удар)</button></div></div><div class="p-4 sm:p-6 flex-1 grid grid-cols-1 sm:grid-cols-2 gap-4 items-stretch bg-[#070b14]"><div class="flex flex-col justify-between gap-4 rounded-xl border border-sky-500/40 bg-gradient-to-b from-slate-900/90 to-slate-950/95 p-5 shadow-[0_0_24px_rgba(56,189,248,0.12)]"><div class="flex flex-col gap-2"><div class="flex items-center justify-between gap-2"><span class="material-icons text-sky-400 !text-2xl">all_inclusive</span><div class="gc-badge inline-flex items-center shrink-0 max-w-full overflow-hidden whitespace-nowrap text-ellipsis rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors select-none shadow-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-card border-sky-500/40 text-sky-300"><span class="truncate">Классика</span></div></div><h2 class="text-lg font-semibold text-slate-100">Классические волны</h2><p class="text-xs sm:text-sm text-slate-400 leading-relaxed">Бесконечное восхождение по волнам противников с боссами каждые 7 волн, лавкой улучшений, реликвиями и кузницей рун.</p></div><button class="gc-button font-sans inline-flex items-center justify-center whitespace-nowrap text-sm transition-colors cursor-pointer relative overflow-visible focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:pointer-events-none disabled:opacity-50 select-none shadow-none max-w-full after:absolute after:-inset-y-1.5 after:inset-x-0 after:content-[&quot;&quot;] bg-primary text-primary-foreground border border-transparent hover:bg-primary-hover active:opacity-90 h-10 px-6 rounded-full w-full font-semibold bg-gradient-to-r from-sky-500 to-indigo-600 hover:from-sky-400 hover:to-indigo-500"><span class="material-icons !text-lg me-1.5">play_arrow</span>Играть: Классические волны</button></div><div class="flex flex-col justify-between gap-3 rounded-xl border border-amber-500/40 bg-gradient-to-b from-slate-900/90 to-slate-950/95 p-5 shadow-[0_0_24px_rgba(245,158,11,0.12)]"><div class="flex flex-col gap-2"><div class="flex items-center justify-between gap-2"><span class="material-icons text-amber-400 !text-2xl">castle</span><div class="gc-badge inline-flex items-center shrink-0 max-w-full overflow-hidden whitespace-nowrap text-ellipsis rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors select-none shadow-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-card border-amber-500/40 text-amber-300"><span class="truncate">Контракты риска и развилки</span></div></div><h2 class="text-lg font-semibold text-slate-100">Башня испытаний</h2><div class="flex flex-col gap-1.5"><span class="text-[11px] font-medium text-amber-200">Контракт риска перед входом:</span><div class="grid grid-cols-2 gap-1.5"><button class="gc-button font-sans justify-center whitespace-nowrap font-medium transition-colors cursor-pointer relative overflow-visible focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:pointer-events-none disabled:opacity-50 select-none shadow-none max-w-full after:absolute after:inset-x-0 after:content-[&quot;&quot;] bg-primary text-primary-foreground border border-transparent hover:bg-primary-hover active:opacity-90 px-3 text-xs rounded-full after:-inset-y-2 h-auto flex flex-col items-start text-left gap-0.5"><span class="text-[11px] font-semibold">Без контракта</span><span class="text-[9.5px] opacity-80 leading-tight whitespace-normal">Стандартные правила Башни (×1.0 золота)</span></button><button class="gc-button font-sans justify-center whitespace-nowrap font-medium transition-colors cursor-pointer relative overflow-visible focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:pointer-events-none disabled:opacity-50 select-none shadow-none max-w-full after:absolute after:inset-x-0 after:content-[&quot;&quot;] bg-card border border-border text-foreground hover:bg-muted active:bg-accent px-3 text-xs rounded-full after:-inset-y-2 h-auto flex flex-col items-start text-left gap-0.5"><span class="text-[11px] font-semibold">Хрупкая печать</span><span class="text-[9.5px] opacity-80 leading-tight whitespace-normal">−30% макс. ОЗ мага · +45% золота за этажи</span></button><button class="gc-button font-sans justify-center whitespace-nowrap font-medium transition-colors cursor-pointer relative overflow-visible focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:pointer-events-none disabled:opacity-50 select-none shadow-none max-w-full after:absolute after:inset-x-0 after:content-[&quot;&quot;] bg-card border border-border text-foreground hover:bg-muted active:bg-accent px-3 text-xs rounded-full after:-inset-y-2 h-auto flex flex-col items-start text-left gap-0.5"><span class="text-[11px] font-semibold">Броня титанов</span><span class="text-[9.5px] opacity-80 leading-tight whitespace-normal">+35% ОЗ всех врагов · +55% золота за этажи</span></button><button class="gc-button font-sans justify-center whitespace-nowrap font-medium transition-colors cursor-pointer relative overflow-visible focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:pointer-events-none disabled:opacity-50 select-none shadow-none max-w-full after:absolute after:inset-x-0 after:content-[&quot;&quot;] bg-card border border-border text-foreground hover:bg-muted active:bg-accent px-3 text-xs rounded-full after:-inset-y-2 h-auto flex flex-col items-start text-left gap-0.5"><span class="text-[11px] font-semibold">Эфирный голод</span><span class="text-[9.5px] opacity-80 leading-tight whitespace-normal">−35% реген. маны · +50% золота за этажи</span></button></div></div></div><button class="gc-button font-sans inline-flex items-center justify-center whitespace-nowrap text-sm transition-colors cursor-pointer relative overflow-visible focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:pointer-events-none disabled:opacity-50 select-none shadow-none max-w-full after:absolute after:-inset-y-1.5 after:inset-x-0 after:content-[&quot;&quot;] bg-primary text-primary-foreground border border-transparent hover:bg-primary-hover active:opacity-90 h-10 px-6 rounded-full w-full font-semibold bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500"><span class="material-icons !text-lg me-1.5">castle</span>Войти в Башню испытаний</button></div></div></div></div></body></html>
+</style></head><body class=""><div id="root"><div role="status" class="p-5 text-slate-100 bg-[#070b14] min-h-[100dvh]">Загрузка профиля…</div></div><noscript>Для игры включите JavaScript.</noscript></body></html>
